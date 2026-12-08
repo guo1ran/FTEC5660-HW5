@@ -63,11 +63,10 @@ echo "DEEPSEEK_API_KEY=your_key_here" > .env
 python3 hw5.py --desk public_desk
 ```
 
-The starter runs as it is, without learning anything. It prints the score of
-`INITIAL_INSTRUCTIONS` on `test.json` and writes:
+The runner evaluates the final instructions on `test.json` and writes:
 
 - `best_instructions.txt`: the instructions your loop kept,
-- `history.csv`: one row per round of your loop,
+- `history.csv`: one row per scored revision,
 - `results.csv`: every test question with your answer and the desk's answer.
 
 A full run with a working loop takes about 5-15 minutes and about US$0.30-0.50
@@ -108,4 +107,102 @@ questions and the desks' answers were written for this course.
 
 ## Homework 5 solution
 
-(Write your report here: see the handout.)
+### Learning loop
+
+```mermaid
+flowchart TD
+    A["Score initial instructions on check.json"] --> B{"Another attempt allowed?"}
+    B -->|Yes| C["Sample learn.json mistakes or reuse cached sample"]
+    C --> D["Optimizer proposes instructions"]
+    D --> E["Score revision on check.json"]
+    E --> F{"Higher check score?"}
+    F -->|Yes| G["Keep revision and clear cached mistakes"]
+    G --> B
+    F -->|No| H["Keep current instructions and retry with cached mistakes"]
+    H --> B
+    B -->|No| I["Return best instructions"]
+    C -->|No usable mistakes| I
+    D -->|Empty reply| I
+    I --> J["Runner scores test.json"]
+```
+
+I first score the initial instructions on the check set. To build feedback, I
+score the current instructions on the learning set and take up to two wrong
+numeric answers per question type. Each example includes the report, question,
+analyst's answer, and reference answer. The optimizer uses those examples to
+compare plausible formulas and checks the denominator, sign, units, elapsed
+years, and precision before proposing a complete set of instructions. I keep
+a revision only when its check accuracy is strictly higher. A rejected
+revision leaves the current instructions in place, so the next attempt can
+reuse the same mistakes and tell the optimizer what was already tried. The
+loop stops after at most five attempts or earlier when it reaches a perfect
+check score, has no usable mistakes, lacks enough model calls for another
+round, or receives an empty optimizer response. The analyst reads one
+question and report per call and returns a single numeric answer in JSON.
+
+### Public desk results
+
+```mermaid
+xychart-beta
+    title "Check accuracy by round"
+    x-axis ["Initial", "Round 1", "Round 2", "Round 3"]
+    y-axis "Accuracy (%)" 0 --> 100
+    line [56, 66, 76, 99]
+```
+
+| Check evaluation | Accuracy | Decision |
+| --- | ---: | --- |
+| Initial instructions | 56% | Starting point |
+| Round 1 | 66% | Kept |
+| Round 2 | 76% | Kept |
+| Round 3 | 99% | Kept |
+
+The public test score rose from **55/100** with the starter instructions to
+**100/100** after learning, an increase of **45 percentage points**. The full
+run took **4.3 minutes**, and `improve()` used **723 model calls**. The candidate
+scores come from [history.csv](history.csv).
+
+### What the optimizer learned
+
+The full learned prompt is in [best_instructions.txt](best_instructions.txt).
+Here, `early` and `late` are the corresponding values in the question.
+
+| Wording | Learned convention | Public test example |
+| --- | --- | --- |
+| “What was the change?” | Signed percentage change, `(late - early) / early × 100` | T009 uses 114 and 116 to get 1.7544%. |
+| Multi-year “growth” | Compound annual growth rate, `((late / early)^(1 / n) - 1) × 100`, where `n` is the elapsed years | T005 uses 210,027 and 339,096 over two intervals to get 27.0644% per year. |
+| “How did X as a share of Y change?” | Subtract the two years' shares and report the difference in percentage points | T004 returns about −0.4226 percentage points. |
+| “By how much did X increase or decrease?” | Give the positive magnitude when the observed direction matches the wording, in the displayed table units | T003 returns 89 for a decrease from 1,826 to 1,737. |
+
+The instructions preserve precision during intermediate calculations. One
+line is too broad about zero values. A zero starting denominator can make
+percentage growth undefined, while a zero ending value with a nonzero start
+can still give a valid result. For example, a simple percentage change from
+100 to 0 is −100%. That wording could also lead the model to return prose
+where the runner expects a numeric JSON reply.
+
+### Remaining error analysis
+
+All 100 public test rows were marked correct in `results.csv`, so this run has
+no observed test error to analyze. One useful near-miss is T003. A model that
+reports signed change would return −89, but the desk asks for the magnitude of
+the decrease and expects 89. The final analyst returned 89. The last check
+score was 99%, so one check item was graded incorrect. The runner saves the
+round's aggregate check score, which does not identify that item.
+
+### Reflection
+
+My first guideline is to decide how to judge an AI suggestion before looking
+at its output. In this assignment, the optimizer could produce a convincing
+formula, but I still needed to see whether it improved answers on questions
+outside the examples it learned from. I would use the same principle when
+asking AI to help with a spreadsheet or a report. A formula should survive a
+manual check, and a factual claim should have a source I can verify.
+
+My second guideline is to keep practicing the judgment I delegate. The model
+can propose several interpretations of a financial question quickly. I should
+still be able to explain why a change in share is measured in percentage
+points, or why a decrease can be reported as a positive amount. Building
+this loop made that division of work concrete. The model generates revisions,
+and I decide what evidence counts, which metric to use, and when the result
+is reliable enough for the task.

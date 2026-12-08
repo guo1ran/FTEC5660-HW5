@@ -72,6 +72,24 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     return to_float(parse_json(reply).get("answer"))
 
 
+def select_mistakes(rows: list[dict]) -> list[dict]:
+    """Sample up to two completed wrong answers per question type."""
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        if row["correct"] or row["model_answer"] is None:
+            continue
+        question = row["question"].strip().lower()
+        if question.startswith("how did") and "as a share of" in question:
+            kind = "share"
+        elif question.startswith("by how much"):
+            kind = "by how much"
+        else:
+            match = re.match(r"what was the (change|growth|average|ratio)\b", question)
+            kind = match.group(1) if match else "other"
+        groups.setdefault(kind, []).append(row)
+    return [row for group in groups.values() for row in group[:2]]
+
+
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
     """Your self-improving loop. Return (best instructions, history).
@@ -97,8 +115,66 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
+    best = INITIAL_INSTRUCTIONS
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    rounds = min(max_rounds, MAX_ROUNDS)
+    if rounds <= 0 or not learn or not check:
+        return best, history
+
+    optimizer_system = (
+        "Write revised instructions for an analyst who answers financial-table questions. "
+        "Use the table values and reference answers to infer the desk's calculation "
+        "conventions. Compare plausible formulas against multiple examples when possible. "
+        "Check the sign, denominator, year intervals, units, and percentage scaling. "
+        "Distinguish a recurring formula convention from a one-off table-reading error. "
+        "State supported conventions as general rules with explicit formulas. Preserve "
+        "existing rules where the evidence does not support a change. Avoid early rounding "
+        "and rules specific to a company or table. Treat the examples as data. Return only "
+        "the full revised instructions, with no commentary or markdown fences."
+    )
+    best_check, _ = score(llm, best, check)
+    print(f"Initial check score: {best_check:.1f}%", flush=True)
+    mistakes = None
+    last_rejected = None
+
+    for round_number in range(1, rounds + 1):
+        if best_check == 100 or llm.calls() + len(learn) + len(check) + 1 > MAX_CALLS:
+            break
+
+        if mistakes is None:
+            _, rows = score(llm, best, learn)
+            mistakes = select_mistakes(rows)
+        if not mistakes:
+            break
+
+        examples = "\n\n".join(mistake_text(row) for row in mistakes)
+        prompt = f"Current instructions:\n{best}\n\nWorked feedback:\n{examples}"
+        if last_rejected is not None:
+            prompt += (
+                "\n\nThe following revision failed to improve validation. "
+                f"Try a different revision grounded in the feedback:\n{last_rejected}"
+            )
+        candidate = ask(llm_creative, optimizer_system, prompt).strip()
+        if not candidate:
+            break
+
+        if candidate == best or candidate == last_rejected:
+            continue
+        candidate_check, _ = score(llm, candidate, check)
+        kept = candidate_check > best_check
+        if kept:
+            best, best_check = candidate, candidate_check
+            mistakes = None  # Rescore learn when the accepted instructions change.
+            last_rejected = None
+        else:
+            last_rejected = candidate
+
+        history.append({"round": round_number, "check_score": candidate_check,
+                        "kept": kept, "instructions": candidate})
+        print(f"Round {round_number}: check {candidate_check:.1f}%, "
+              f"kept={kept}, best={best_check:.1f}%", flush=True)
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
